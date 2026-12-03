@@ -1,0 +1,3 @@
+numpy
+pillow>=9.1
+pygame        # only needed for live mode (exports work without it)
