@@ -16,7 +16,8 @@ import os
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from scene import GIFTS, TAU, build_scene
+from crowd import Crowd
+from scene import GIFTS, TAU, build_scene, make_plaza
 
 # sparse -> dense (the classic ASCII-art brightness ramp)
 RAMP = ".'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$"
@@ -84,7 +85,8 @@ class Sky:
         sp = []
         while len(sp) < 7:
             r, c = rng.integers(2, rows - 2), rng.integers(4, cols - 4)
-            if abs(c - cols / 2) > cols * 0.24 or r < rows * 0.12:
+            in_hud = r < 10 and (c < 62 or c > cols - 24)                # keep the text corners clear
+            if not in_hud and (abs(c - cols / 2) > cols * 0.24 or r < rows * 0.12):
                 sp.append((r, c, int(rng.integers(2, 6)), rng.uniform(0, TAU)))
         self.sparkles = sp
 
@@ -126,7 +128,7 @@ class Sky:
 # --------------------------------------------------------------- renderer
 class Renderer:
     def __init__(self, width, height, font_size=None, font_path=None, seed=7,
-                 caption="@jvzxy.ascii", loop=24.0, shift=0.0, hud=True, tilt=0.22):
+                 caption="@jvzxy.ascii", loop=24.0, shift=0.0, hud=True, tilt=0.22, people=True):
         self.W, self.H, self.loop, self.tilt = int(width), int(height), float(loop), tilt
         self.caption, self.hud_on = caption, hud
 
@@ -149,9 +151,11 @@ class Renderer:
             self.atlas[i] = np.asarray(img) / 255.0
         self.ink = np.clip(self.atlas.mean(axis=(1, 2)) * 3.0, 0, 1)
         self.ramp = np.array([self.cmap[c] for c in RAMP])
+        self.ramp_people = np.array([self.cmap[c] for c in ":;+=ox*#%&8B@"])   # solid, clean glyphs for people
 
-        # ---- camera: auto-fit the whole scene (tree + ground + gifts) on screen
+        # ---- camera: auto-fit the whole scene (tree + ground + gifts + the people's lanes)
         self.cam = 16.0
+        self.Mt = self._matrix(0.0)                                   # tilt only (no turntable spin)
         probe = build_scene(ppu=25.0, seed=seed)["pos"]
         ys, xs = [], []
         for a in (0.0, 0.8, 1.6, 2.4):
@@ -159,6 +163,12 @@ class Renderer:
             f = self.cam / (self.cam - p[:, 2])
             ys += [(p[:, 1] * f).min(), (p[:, 1] * f).max()]
             xs.append(np.abs(p[:, 0] * f).max())
+        if people:                                                    # reserve room for the visitors
+            lanes = np.array([(x, y, z) for x in (-4.7, 4.7) for y in (-1.9, -0.4) for z in (-2.7, 1.9)],
+                             np.float32) @ self.Mt.T
+            f = self.cam / (self.cam - lanes[:, 2])
+            ys += [(lanes[:, 1] * f).min(), (lanes[:, 1] * f).max()]
+            xs.append(np.abs(lanes[:, 0] * f).max() + 0.3)
         lo, hi, half_w = min(ys), max(ys), max(xs)
         k = self.ch / self.cw                                         # cells are taller than wide
         self.scale_r = min(0.80 * self.rows / (hi - lo), 0.46 * self.cols / (half_w * k))
@@ -166,8 +176,16 @@ class Renderer:
         self.cx = self.cols * (0.5 + shift)
         self.cy = self.rows * 0.5 + 0.5 * (hi + lo) * self.scale_r
 
-        # ---- scene + sky
-        self.scene = build_scene(ppu=5.0 * self.scale_r * self.scale_c, seed=seed)
+        # ---- scene, plaza, people, sky
+        cells_per_unit2 = self.scale_r * self.scale_c
+        half_world = 0.5 * self.cols / self.scale_c
+        self.scene = build_scene(ppu=5.0 * cells_per_unit2, seed=seed)
+        plaza = make_plaza(np.random.default_rng(seed + 5), 5.0 * cells_per_unit2, half_world * 1.3)
+        if not people:
+            plaza = {k: v[:0] for k, v in plaza.items()}
+        self.floor = plaza
+        self.floor_pos, self.floor_nrm = plaza["pos"] @ self.Mt.T, plaza["nrm"] @ self.Mt.T
+        self.crowd = Crowd(4.0 * cells_per_unit2, self.loop, half_world, seed) if people else None
         self.sky = Sky(self.rows, self.cols, self.loop, np.random.default_rng(seed + 1))
         self.dither = np.random.default_rng(seed + 2).random((self.rows, self.cols, 3)).astype(np.float32)
         l1 = np.array([-0.65, 0.50, 0.55], np.float32)
@@ -217,46 +235,92 @@ class Renderer:
         self.sky.snow(t, 0, put)
         self.sky.snow(t, 1, put)
 
-        # --- 3D: rotate, project, z-buffer
+        # --- 3D: the turntable scene (spins), the plaza and the people (fixed to the room)
         M = self._matrix(t)
-        p = S["pos"] @ M.T
-        row, col = self._project(p)
-        ok = (row >= 0) & (row < self.rows) & (col >= 0) & (col < self.cols)
+        n_s = S["nrm"] @ M.T
+        p_s = S["pos"] @ M.T
+        if self.crowd is not None:
+            cl = self.crowd.cloud(t)
+            p_c, n_c = cl["pos"] @ self.Mt.T, cl["nrm"] @ self.Mt.T
+        else:
+            p_c = n_c = np.zeros((0, 3), np.float32)
+        Ns, Nf = len(p_s), len(self.floor_pos)
+        pos = np.concatenate([p_s, self.floor_pos, p_c])
+        facing = np.concatenate([n_s[:, 2] > -0.3, np.ones(Nf, bool), n_c[:, 2] > -0.3])  # drop back faces
+
+        row, col = self._project(pos)
+        ok = facing & (row >= 0) & (row < self.rows) & (col >= 0) & (col < self.cols)
         ids = np.nonzero(ok)[0]
         cell = row[ids] * self.cols + col[ids]
-        order = np.lexsort((-p[ids, 2], cell))                        # per cell, nearest first
+        z = pos[ids, 2].astype(np.float64)
+        order = np.argsort(cell + (z.max() - z) / (z.max() - z.min() + 1e-6) * 0.999)   # nearest first
         cs = cell[order]
         first = np.ones(len(cs), bool)
         first[1:] = cs[1:] != cs[:-1]
-        sel = ids[order[first]]
+        sel = ids[order[first]]                                       # one point per cell
 
-        # --- shade the surviving points
-        n = S["nrm"][sel] @ M.T
-        diff = np.clip(n @ self.l1, 0, 1)
-        rim = np.clip(n @ self.l2, 0, 1)
-        spec = np.clip(n @ self.half, 0, 1) ** 24 * S["spec"][sel]
-        e = S["amp"][sel] * (0.5 + 0.5 * np.sin(TAU * S["cyc"][sel] * t / self.loop + S["ph"][sel]))
-        lum = np.clip(0.06 + 0.80 * diff + 0.28 * rim + spec + 0.7 * e, 0, 1)
-        base = S["col"][sel]
-        fog = np.clip(0.8 + 0.25 * p[sel, 2] / 2.0, 0.55, 1.0)[:, None]
-        color = base * (0.35 + 1.00 * lum[:, None]) * fog
-        color += e[:, None] * (0.50 * base + 0.10)                   # twinkle pushes towards white
-        color = np.clip(color, 0, 1) * 255
-
-        r_s, c_s = row[sel], col[sel]
-        ci[r_s, c_s] = self.ramp[(lum * (len(self.ramp) - 1)).astype(int)]
-        cc[r_s, c_s] = color
+        # --- shade the surviving points (tree / plaza / people share one routine)
+        tw = lambda cyc, ph: 0.5 + 0.5 * np.sin(TAU * cyc * t / self.loop + ph)
+        i = sel[sel < Ns]
+        self._paint(ci, cc, row[i], col[i], n_s[i], S["spec"][i], S["amp"][i] * tw(S["cyc"][i], S["ph"][i]),
+                    S["col"][i], pos[i, 2])
+        i = sel[(sel >= Ns) & (sel < Ns + Nf)]
+        j = i - Ns
+        F = self.floor
+        self._paint(ci, cc, row[i], col[i], self.floor_nrm[j], F["spec"][j], F["amp"][j] * tw(F["cyc"][j], F["ph"][j]),
+                    F["col"][j], pos[i, 2], lum_k=0.12)
+        if self.crowd is not None:
+            i = sel[sel >= Ns + Nf]
+            j = i - Ns - Nf
+            if len(i):
+                self._paint(ci, cc, row[i], col[i], n_c[j], cl["spec"][j], cl["emis"][j], cl["col"][j], pos[i, 2],
+                            ramp=self.ramp_people, amb=0.34)
 
         # --- star flare on top of the tree
         sp = S["star"] @ M.T
         sr, sc = self._project(sp[None, :])
         self._flare(ci, put, int(sr[0]), int(sc[0]), t)
 
+        # --- camera flashes
+        if self.crowd is not None:
+            for wp, f in self.crowd.flashes:
+                fr, fc = self._project((wp @ self.Mt.T)[None, :])
+                self._cross(ci, put, int(fr[0]), int(fc[0]), f)
+
         # foreground snow + text
         self.sky.snow(t, 2, put)
         if self.hud_on:
             self._hud(ci, cc, t)
         return ci, cc
+
+    def _paint(self, ci, cc, r, c, n, spec, e, base, z, lum_k=1.0, ramp=None, amb=0.06):
+        """Shade points (diffuse + rim + specular + emission) and write glyph + colour per cell."""
+        if len(r) == 0:
+            return
+        diff = np.clip(n @ self.l1, 0, 1)
+        rim = np.clip(n @ self.l2, 0, 1)
+        sp = np.clip(n @ self.half, 0, 1) ** 24 * spec
+        lum = np.clip(amb + 0.80 * diff + 0.28 * rim + sp + 0.7 * e, 0, 1) * lum_k
+        fog = np.clip(0.8 + 0.25 * z / 2.0, 0.55, 1.0)[:, None]
+        color = base * (0.35 + 1.00 * lum[:, None]) * fog
+        color += e[:, None] * (0.50 * base + 0.10)                   # emission pushes towards white
+        ramp = self.ramp if ramp is None else ramp
+        ci[r, c] = ramp[(lum * (len(ramp) - 1)).astype(int)]
+        cc[r, c] = np.clip(color, 0, 1) * 255
+
+    def _cross(self, ci, put, r0, c0, f):
+        """Little white starburst for a camera flash."""
+        if f < 0.12:
+            return
+        col = np.array([255, 255, 255], np.float32)
+        put([r0], [c0], "*", col)
+        L = 1 + int(round(2 * f))
+        for k in range(1, L + 1):
+            b = f * (1 - (k - 1) / (L + 1))
+            for (rr, cc_, g) in ((r0 - k, c0, "|"), (r0 + k, c0, "|"),
+                                 (r0, c0 - 2 * k, "-"), (r0, c0 + 2 * k, "-")):
+                if 0 <= rr < self.rows and 0 <= cc_ < self.cols and ci[rr, cc_] == 0:
+                    put([rr], [cc_], g, col * b)
 
     def _flare(self, ci, put, r0, c0, t):
         b = 0.5 + 0.5 * np.sin(TAU * 6 * t / self.loop)
@@ -278,13 +342,15 @@ class Renderer:
         S, dim = self.scene, (95, 105, 125)
         on = int(((0.5 + 0.5 * np.sin(TAU * S["orn_cyc"] * t / self.loop + S["orn_ph"])) > 0.55).sum())
         d = days_to_christmas()
-        left = 4
-        r0 = self.rows - 6
+        left, r0 = 4, 3
         self._text(ci, cc, r0, left, self.caption, (150, 162, 190))
         self._text(ci, cc, r0 + 2, left, f"lights on {on:2d}/{len(S['orn_cyc'])}    "
                                          f"snowflakes {self.sky.n_snow}", dim)
-        self._text(ci, cc, r0 + 3, left, f"gifts {len(GIFTS)}    "
-                                         + ("merry christmas!" if d == 0 else f"{d} days to christmas"), dim)
+        extra = ""
+        if self.crowd is not None:
+            extra = f"    people {self.crowd.n_people}    photos taken {self.crowd.photos(t)}"
+        self._text(ci, cc, r0 + 3, left, f"gifts {len(GIFTS)}{extra}", dim)
+        self._text(ci, cc, r0 + 4, left, "merry christmas!" if d == 0 else f"{d} days to christmas", dim)
         timer = f"t {t % self.loop:05.2f}s"
         c = self.cols - len(timer) - 4
         self._text(ci, cc, 3, c, timer, (150, 162, 190))

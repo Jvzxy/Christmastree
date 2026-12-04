@@ -6,8 +6,8 @@
   python main.py --mp4 tree.mp4        seamless looping video (pip install imageio-ffmpeg)
   python main.py --gif tree.gif        seamless looping GIF (big files, use small --size)
 
-Handy options: --size 2560x1440  --shift 0.15 (move tree right, clear of icons)
-               --caption "@yourname.ascii"  --no-hud  --font-size 14  --loop 24
+Handy options: --size 2560x1440  --shift 0.15 (move tree right, clear of icons)  --no-people
+               --caption "@jvzxy.ascii"  --no-hud  --font-size 14  --loop 24
 """
 import argparse
 import shutil
@@ -101,7 +101,7 @@ def run_live(args):
     pygame.display.set_caption("ASCII Christmas")
 
     r = Renderer(w, h, args.font_size, args.font, args.seed, args.caption, args.loop,
-                 args.shift, not args.no_hud)
+                 args.shift, not args.no_hud, people=not args.no_people)
     clock = pygame.time.Clock()
     t0 = time.perf_counter()
     running = True
@@ -127,12 +127,13 @@ def main():
     ap.add_argument("--windowed", action="store_true", help="live mode in a window, not fullscreen")
     ap.add_argument("--size", help="WIDTHxHEIGHT (exports default to 1920x1080)")
     ap.add_argument("--fps", type=int, help="frames per second (live 30, mp4 30, gif 12)")
-    ap.add_argument("--t", type=float, default=7.4, help="time in seconds for --png")
+    ap.add_argument("--t", type=float, default=9.1, help="time in seconds for --png")
     ap.add_argument("--loop", type=float, default=24.0, help="seconds per full turn / loop")
     ap.add_argument("--shift", type=float, default=0.0,
                     help="move the tree sideways as a fraction of the width (e.g. 0.15)")
     ap.add_argument("--caption", default="@jvzxy.ascii", help="small text bottom-left")
     ap.add_argument("--no-hud", action="store_true", help="hide the little text overlays")
+    ap.add_argument("--no-people", action="store_true", help="just the tree, no visitors")
     ap.add_argument("--font-size", type=int, help="pixels; bigger = chunkier characters")
     ap.add_argument("--font", help="path to a .ttf monospace font")
     ap.add_argument("--seed", type=int, default=7, help="changes ornament / star placement")
@@ -146,7 +147,7 @@ def main():
     w, h = parse_size(args.size or "1920x1080")
     w, h = w - w % 2, h - h % 2                                   # video wants even sizes
     r = Renderer(w, h, args.font_size, args.font, args.seed, args.caption, args.loop,
-                 args.shift, not args.no_hud)
+                 args.shift, not args.no_hud, people=not args.no_people)
     if args.png:
         export_png(r, args.png, args.t)
     if args.gif:

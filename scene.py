@@ -279,3 +279,25 @@ def build_scene(ppu, seed=7):
     scene["orn_cyc"], scene["orn_ph"] = orn_cyc, orn_ph
     scene["star"] = np.array([0.0, 2.16, 0.0], np.float32)
     return scene
+
+
+def make_plaza(rng, ppu, half_w):
+    """Faint snowy plaza that the visitors walk on. It is NOT part of the spinning turntable."""
+    zlo, zhi = -3.6, 4.2
+    n = int(2 * half_w * (zhi - zlo) * ppu * 0.035)
+    x = rng.uniform(-half_w, half_w, n)
+    z = rng.uniform(zlo, zhi, n)
+    fade = np.exp(-(x / (0.85 * half_w)) ** 2) * np.exp(-((z - 0.3) / 3.0) ** 2)
+    keep = fade > 0.12                                   # don't hide the stars behind invisible dots
+    x, z, fade = x[keep], z[keep], fade[keep]
+    n = len(x)
+    pos = np.stack([x, GROUND_Y + rng.normal(0, 0.004, n), z], -1)
+    nrm = np.stack([rng.normal(0, 0.05, n), np.ones(n), rng.normal(0, 0.05, n)], -1)
+    col = np.array([0.26, 0.34, 0.55]) * (0.7 + 0.3 * rng.random(n))[:, None] * fade[:, None]
+    c = cloud(pos, nrm, col, spec=0.0)
+    sp = rng.random(n) < 0.04
+    c["col"][sp] = np.array([0.8, 0.9, 1.0]) * fade[sp][:, None]
+    c["amp"][sp] = 0.9
+    c["cyc"][sp] = rng.integers(2, 7, sp.sum())
+    c["ph"][sp] = rng.uniform(0, TAU, sp.sum())
+    return c
